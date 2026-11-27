@@ -26,6 +26,7 @@ use lsp_types::{
 };
 use paths::Utf8PathBuf;
 use project_model::{CargoWorkspace, ManifestPath, ProjectWorkspaceKind};
+use semver::Version;
 use serde_json::json;
 use stdx::{format_to, never};
 use syntax::{TextRange, TextSize};
@@ -2413,22 +2414,20 @@ fn run_rustfmt(
     let source_root_id = snap.analysis.source_root_id(file_id).ok();
     let crates = snap.analysis.relevant_crates_for(file_id)?;
 
-    // try to chdir to the file so we can respect `rustfmt.toml`
-    // FIXME: use `rustfmt --config-path` once
-    // https://github.com/rust-lang/rustfmt/issues/4660 gets fixed
-    let current_dir = match text_document.uri.to_file_path() {
+    let file_dir = match text_document.uri.to_file_path() {
         Ok(mut path) => {
             // pop off file name
-            if path.pop() && path.is_dir() { path } else { std::env::current_dir()? }
+            if path.pop() && path.is_dir() { Some(path) } else { None }
         }
         Err(_) => {
             tracing::error!(
                 text_document = ?text_document.uri,
                 "Unable to get path, rustfmt.toml might be ignored"
             );
-            std::env::current_dir()?
+            None
         }
     };
+    let current_dir = std::env::current_dir()?;
 
     let mut command = match snap.config.rustfmt(source_root_id) {
         RustfmtConfig::Rustfmt { extra_args, enable_range_formatting } => {
@@ -2443,6 +2442,33 @@ fn run_rustfmt(
             };
             let edition = editions.iter().copied().max();
 
+            const VERSION: Version = Version::new(1, 101, 0);
+            let Ok(toolchains) = crates
+                .iter()
+                .map(|&krate| snap.analysis.crate_toolchain(krate))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return Ok(None);
+            };
+            // Proper `rustfmt --config-path` support started working in the middle of the 1.101 nightly
+            // release, so we dont want to break on half of the nightlies.
+            let has_good_config_path = match toolchains.iter().min() {
+                Some(Some(v)) if v.pre.as_str() == "nightly" => *v > VERSION,
+                Some(Some(v)) => *v >= VERSION,
+                Some(None) | None => false,
+            };
+            // For lower versions without proper `--config-path` support, we need to chdir to the file so we
+            // can respect `rustfmt.toml`. Admittedly, `rustfmt` can be separately overridden by passing
+            // `+<toolchain>` as an extra argument, but checking the toolchain versions should be good
+            // enough for most cases.
+            let current_dir = match &file_dir {
+                Some(dir) if !has_good_config_path => dir,
+                Some(_) | None => &current_dir,
+            };
+            let has_config_path_override = extra_args
+                .iter()
+                .any(|arg| arg == "--config-path" || arg.starts_with("--config-path="));
+
             // FIXME: Set RUSTUP_TOOLCHAIN
             let mut cmd = toolchain::command(
                 toolchain::Tool::Rustfmt.path(),
@@ -2454,6 +2480,17 @@ fn run_rustfmt(
             if let Some(edition) = edition {
                 cmd.arg("--edition");
                 cmd.arg(edition.to_string());
+            }
+
+            // Make `rustfmt` start the search for config files from the directory of the file being
+            // formatted. This aligns with the behavior of `cargo fmt`, where `rustfmt` knows where
+            // to start looking for config files from file path being passed in.
+            if let Some(file_dir) = file_dir
+                && has_good_config_path
+                && !has_config_path_override
+            {
+                cmd.arg("--config-path");
+                cmd.arg(file_dir);
             }
 
             if let Some(range) = range {
@@ -2488,6 +2525,7 @@ fn run_rustfmt(
             cmd
         }
         RustfmtConfig::CustomCommand { command, args } => {
+            let current_dir = file_dir.unwrap_or(current_dir);
             let cmd = Utf8PathBuf::from(&command);
             let target_spec = TargetSpec::for_file(snap, file_id).ok().flatten();
             let extra_env = snap.config.extra_env(source_root_id);

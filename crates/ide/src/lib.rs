@@ -65,7 +65,7 @@ use std::time::Duration;
 use cfg::CfgOptions;
 use fetch_crates::CrateInfo;
 use hir::{ChangeWithProcMacros, EditionedFileId, crate_def_map, sym};
-use ide_db::base_db::TargetKind;
+use ide_db::base_db::{TargetKind, Version};
 use ide_db::{
     FxHashMap, FxIndexSet,
     base_db::{
@@ -691,6 +691,11 @@ impl Analysis {
     /// Returns the edition of the given crate.
     pub fn crate_edition(&self, crate_id: Crate) -> Cancellable<Edition> {
         self.with_db(|db| crate_id.data(db).edition)
+    }
+
+    /// Returns the toolchain version of the given crate.
+    pub fn crate_toolchain(&self, crate_id: Crate) -> Cancellable<Option<Version>> {
+        self.with_db(|db| crate_id.workspace_data(db).toolchain.clone())
     }
 
     /// Returns whether the given crate is a proc macro.
